@@ -12,6 +12,20 @@ see `AGENTS.md` if you're an AI coding agent about to add an entry here.
 
 ## [Unreleased]
 
+### Added
+- `check_job_status()` reports `snapshot_status` and
+  `snapshot_is_error_capture` from the job's `http_status`, so a capture of a
+  403 block page is not mistaken for a copy of the document.
+
+### Changed
+- `check(cdx_fallback=True)` also runs when the availability API's snapshot is
+  a capture of an error response.
+
+### Fixed
+- The CDX fallback looks past a newest capture that is unusable to an older
+  usable one, and accepts a `warc/revisit` record with no matching `200` row
+  when its own replay answers `200`. Not yet observed against the live API.
+
 ## [0.5.1] — 2026-11-11
 
 ### Added

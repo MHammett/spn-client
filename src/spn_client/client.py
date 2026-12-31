@@ -96,6 +96,8 @@ class JobStatusResult(TypedDict, total=False):
     snapshot_ts: str
     snapshot_age_days: int | None
     snapshot_stale: bool
+    snapshot_status: str
+    snapshot_is_error_capture: bool
     screenshot_url: str | None
     duration_seconds: float | None
     resources: list[str] | None
@@ -848,6 +850,64 @@ def _cdx_captures(
     return [dict(zip(header, row)) for row in rows if isinstance(row, list)]
 
 
+#: How many of the newest CDX rows are considered, and how many revisit records
+#: among them are chased. Each revisit costs up to two more paced requests.
+_CDX_LOOKBACK = 10
+_MAX_REVISITS_RESOLVED = 2
+
+
+def _newest_usable_capture(
+    url: str, rows: list[dict[str, str]], newer_than: str, timeout: float
+) -> tuple[dict[str, str], str, bool] | None:
+    """``(row, status, is_revisit)`` for the newest usable capture, or None."""
+    chased = 0
+    for row in sorted(rows, key=lambda r: r.get("timestamp", ""), reverse=True):
+        ts = row.get("timestamp", "")
+        # Fixed-width digits, so string order is time order. Equal is "nothing
+        # newer": the availability answer already had it.
+        if not ts or ts <= newer_than:
+            return None
+        status = row.get("statuscode", "")
+        if not (row.get("mimetype") == "warc/revisit" or status == "-"):
+            if status.startswith("2"):
+                return row, status, False
+            continue
+        if chased >= _MAX_REVISITS_RESOLVED:
+            continue
+        chased += 1
+        digest = row.get("digest")
+        pointed_at = (
+            _cdx_captures(
+                url,
+                timeout,
+                limit="1",
+                filter=["statuscode:200", f"digest:{digest}"],
+            )
+            if digest
+            else []
+        )
+        if pointed_at:
+            return row, pointed_at[0].get("statuscode", "200"), True
+        if _replay_is_ok(row.get("original") or url, ts, timeout):
+            return row, "200", True
+    return None
+
+
+def _replay_is_ok(original: str, ts: str, timeout: float) -> bool:
+    """True when replaying this exact capture answers 200. The replay repeats
+    the captured status, so a revisit of a block page or a 404 does not."""
+    try:
+        resp = _paced_get(
+            f"https://web.archive.org/web/{ts}id_/{original}", timeout, attempts=1
+        )
+    except requests.exceptions.HTTPError as exc:
+        if getattr(exc.response, "status_code", None) == 429:
+            raise
+        return False
+    # A redirect to a different capture says nothing about this one.
+    return resp.status_code == 200 and f"/web/{ts}" in str(resp.url)
+
+
 def _apply_cdx_second_opinion(
     result: CheckResult, url: str, timeout: float, stale_days: int | None
 ) -> None:
@@ -855,18 +915,23 @@ def _apply_cdx_second_opinion(
     ``check()``'s ``cdx_fallback`` for why, and for the evidence.
 
     Only ever *promotes*: CDX replaces the availability answer when it holds a
-    newer capture that is a real one, and otherwise leaves it exactly as it was.
-    A failure lands in ``cdx_error`` and changes nothing else, so turning the
-    fallback on cannot make a lookup that used to succeed fail.
+    usable capture that is newer than that answer's, or any usable capture when
+    that answer is a capture of an error response. Otherwise it is left exactly
+    as it was. A failure lands in ``cdx_error`` and changes nothing else, so
+    turning the fallback on cannot make a lookup that used to succeed fail.
 
-    "A real one" is the whole difficulty. A capture with status ``200`` is. A
+    The newest rows are walked back from the latest, because the latest is not
+    always the usable one: an origin that now refuses archive.org leaves a 403
+    capture on top of a good one.
+
+    "Usable" is the whole difficulty. A capture with status ``200`` is. A
     4xx/5xx capture is not, because ``check()``'s answer is "a usable copy
     exists". A ``warc/revisit`` record (status ``-``) is the case that motivated
     this: archive.org's dedup records "same bytes as before" as a pointer, and
-    the pointer says nothing about *what* the bytes were. Left unchecked, a page
-    that has answered 404 for a year would be reported freshly archived by its
-    latest revisit. So a revisit is trusted only after a second lookup finds a
-    ``200`` capture carrying the same digest.
+    the pointer says nothing about *what* the bytes were. So a revisit is
+    trusted only after a second lookup finds a ``200`` capture carrying the same
+    digest, or, where this URL's index holds none, after its own replay answers
+    ``200`` without redirecting to another capture.
     """
     if rate_limited_out():
         result["cdx_error"] = (
@@ -874,33 +939,15 @@ def _apply_cdx_second_opinion(
             "(no CDX lookup attempted)"
         )
         return
+    current_is_error = bool(result.get("snapshot_is_error_capture"))
+    newer_than = "" if current_is_error else result.get("snapshot_ts", "")
     try:
-        rows = _cdx_captures(url, timeout, limit="-1")
-        latest = max(rows, key=lambda r: r.get("timestamp", ""), default=None)
-        ts = latest.get("timestamp", "") if latest else ""
-        # Timestamps are fixed-width digits, so string order is time order. Equal
-        # is "nothing newer": the availability answer was already the latest.
-        if latest is None or not ts or ts <= result.get("snapshot_ts", ""):
+        rows = _cdx_captures(url, timeout, limit=f"-{_CDX_LOOKBACK}")
+        latest = _newest_usable_capture(url, rows, newer_than, timeout)
+        if latest is None:
             return
-        status = latest.get("statuscode", "")
-        revisit = latest.get("mimetype") == "warc/revisit" or status == "-"
-        if revisit:
-            digest = latest.get("digest")
-            pointed_at = (
-                _cdx_captures(
-                    url,
-                    timeout,
-                    limit="1",
-                    filter=["statuscode:200", f"digest:{digest}"],
-                )
-                if digest
-                else []
-            )
-            if not pointed_at:
-                return
-            status = pointed_at[0].get("statuscode", "200")
-        elif not status.startswith("2"):
-            return
+        row, status, revisit = latest
+        ts = row["timestamp"]
     except requests.exceptions.RequestException as exc:
         err = redact.redact_url_keys(str(exc))
         log.debug("Wayback CDX lookup failed for %s: %s", url, err)
@@ -919,7 +966,7 @@ def _apply_cdx_second_opinion(
     # replaces; none of them may survive into the promoted result.
     result.pop("snapshot_status", None)
     result.pop("snapshot_is_error_capture", None)
-    original = latest.get("original") or url
+    original = row.get("original") or url
     result.update(
         _snapshot_state(f"https://web.archive.org/web/{ts}/{original}", ts, stale_days)
     )
@@ -1251,7 +1298,11 @@ def check(
             )
         )
 
-    if cdx_fallback and (not result["archived"] or result.get("snapshot_stale")):
+    if cdx_fallback and (
+        not result["archived"]
+        or result.get("snapshot_stale")
+        or result.get("snapshot_is_error_capture")
+    ):
         _apply_cdx_second_opinion(result, url, cdx_timeout, stale_days)
     return result
 
@@ -1865,6 +1916,12 @@ def check_job_status(
         result["resources"] = resources if isinstance(resources, list) else None
         outlinks = data.get("outlinks")
         result["outlinks"] = outlinks if isinstance(outlinks, dict) else None
+        # A job can "succeed" at capturing an error page. Say which status it
+        # captured, as ``check()`` does.
+        http_status = data.get("http_status")
+        if http_status:
+            result["snapshot_status"] = str(http_status)
+            result["snapshot_is_error_capture"] = not str(http_status).startswith("2")
         return result
     if status == "pending":
         resources = data.get("resources")
