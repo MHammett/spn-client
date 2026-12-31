@@ -12,6 +12,8 @@ see `AGENTS.md` if you're an AI coding agent about to add an entry here.
 
 ## [Unreleased]
 
+## [0.5.2] — 2026-12-31
+
 ### Added
 - `check_job_status()` reports `snapshot_status` and
   `snapshot_is_error_capture` from the job's `http_status`, so a capture of a
@@ -268,6 +270,7 @@ async job-status polling, and an explicit archive-outcome vocabulary
 that distinguishes "we asked archive.org" from "archive.org confirmed it
 archived this."
 
+[0.5.2]: https://github.com/MHammett/spn-client/compare/v0.5.1...v0.5.2
 [0.5.1]: https://github.com/MHammett/spn-client/compare/v0.5.0...v0.5.1
 [0.5.0]: https://github.com/MHammett/spn-client/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/MHammett/spn-client/compare/v0.3.1...v0.4.0
