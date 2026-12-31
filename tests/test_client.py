@@ -346,7 +346,7 @@ class TestCheckCdxFallback:
         assert result["snapshot_stale"] is False
 
         latest_call, verify_call = get.call_args_list[1], get.call_args_list[2]
-        assert latest_call.kwargs["params"]["limit"] == "-1"
+        assert latest_call.kwargs["params"]["limit"] == "-10"
         assert latest_call.kwargs["params"]["fl"] == wayback._CDX_FIELDS
         assert verify_call.kwargs["params"]["limit"] == "1"
         assert verify_call.kwargs["params"]["filter"] == [
@@ -374,13 +374,81 @@ class TestCheckCdxFallback:
         """Left unchecked, a page that has answered 404 for a year would be
         reported freshly archived by its latest revisit record."""
         result, get = self._check(
-            [self._old_snapshot(), self._cdx([self.REVISIT]), self._cdx([])]
+            [
+                self._old_snapshot(),
+                self._cdx([self.REVISIT]),
+                self._cdx([]),
+                self._replay(404),
+            ]
         )
 
-        assert get.call_count == 3
+        assert get.call_count == 4
         assert "found_via" not in result
         assert result["snapshot_ts"] == "20240812234508"
         assert result["snapshot_stale"] is True
+
+    def _replay(self, status, ts="20260927204213"):
+        m = self._cdx([])
+        m.status_code = status
+        m.url = f"https://web.archive.org/web/{ts}id_/{self.URL}"
+        if status >= 400:
+            m.raise_for_status.side_effect = requests.exceptions.HTTPError(response=m)
+        return m
+
+    def test_a_revisit_with_no_listed_original_is_trusted_if_it_replays(self):
+        """content-intelligence#495: the revisit record was the only row."""
+        result, get = self._check(
+            [
+                self._availability(),
+                self._cdx([self.REVISIT]),
+                self._cdx([]),
+                self._replay(200),
+            ]
+        )
+
+        assert result["archived"] is True
+        assert result["snapshot_is_revisit"] is True
+        assert result["snapshot_ts"] == "20260927204213"
+        assert "id_/" in get.call_args_list[3].args[0]
+
+    def test_a_replay_that_redirects_to_another_capture_is_not_trusted(self):
+        result, _ = self._check(
+            [
+                self._availability(),
+                self._cdx([self.REVISIT]),
+                self._cdx([]),
+                self._replay(200, ts="20200101000000"),
+            ]
+        )
+
+        assert result["archived"] is False
+
+    def test_an_older_good_capture_is_found_under_a_newer_block_page(self):
+        blocked = ["20261001000000", self.URL, "text/html", "403", "OTHER"]
+        result, _ = self._check(
+            [self._availability(), self._cdx([self.OLD_200, blocked])]
+        )
+
+        assert result["archived"] is True
+        assert result["snapshot_ts"] == "20240812234508"
+
+    def test_an_error_capture_from_availability_is_replaced_by_an_older_good_one(
+        self,
+    ):
+        blocked = self._availability(
+            {
+                "available": True,
+                "url": f"http://web.archive.org/web/20261001000000/{self.URL}",
+                "timestamp": "20261001000000",
+                "status": "403",
+            }
+        )
+        result, _ = self._check(
+            [blocked, self._cdx([self.OLD_200])], stale_days=self.LENIENT
+        )
+
+        assert result["snapshot_ts"] == "20240812234508"
+        assert result["snapshot_is_error_capture"] is False
 
     def test_nothing_newer_leaves_the_availability_answer_alone(self):
         result, get = self._check([self._old_snapshot(), self._cdx([self.OLD_200])])
@@ -1397,6 +1465,23 @@ class TestCheckJobStatus:
             == "https://web.archive.org/web/20260905121627/https://example.com/"
         )
         assert result["snapshot_ts"] == "20260905121627"
+
+    @pytest.mark.parametrize("http_status, is_error", [(200, False), (403, True)])
+    def test_success_reports_the_status_that_was_captured(self, http_status, is_error):
+        """content-intelligence#494: a job can succeed at capturing a block page."""
+        result, _ = self._call(
+            _mock_response(
+                {
+                    "status": "success",
+                    "timestamp": "20261112000000",
+                    "original_url": "https://example.com/a.pdf",
+                    "http_status": http_status,
+                }
+            )
+        )
+
+        assert result["snapshot_status"] == str(http_status)
+        assert result["snapshot_is_error_capture"] is is_error
 
     def test_success_without_a_timestamp_does_not_invent_a_url(self):
         """Half an answer is not an answer. A fabricated snapshot URL is worse

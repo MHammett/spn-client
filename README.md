@@ -73,7 +73,8 @@ record (archive.org's pointer for unchanged content), so a page that has not
 changed can look stale forever however often it is captured; it has been
 reported answering empty for URLs that have captures; and it lags fresh
 captures by hours. Pass `cdx_fallback=True` to have `check()` ask the CDX index
-for the newest capture whenever the answer is "not archived" or "stale":
+for the newest usable capture whenever the answer is "not archived", "stale", or
+a capture of an error response:
 
 ```python
 result = spn_client.check(url, cdx_fallback=True)
@@ -124,7 +125,9 @@ step 2 and poll it whenever your own schedule next revisits this URL:
 status = spn_client.check_job_status(job_id, access_key=ACCESS_KEY, secret_key=SECRET_KEY)
 
 if status["state"] == "success":
-    your_own_storage.mark_archived(url, status["snapshot_url"])
+    # A job can succeed at capturing a 403 block page.
+    if not status.get("snapshot_is_error_capture"):
+        your_own_storage.mark_archived(url, status["snapshot_url"])
 elif status["state"] == "failed":
     category = status["retry_category"]  # "permanent" / "transient" / "quota_exhausted" / None
     if category == "permanent":
